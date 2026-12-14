@@ -204,7 +204,7 @@ validate_names(OtpCert, Permit, Exclude, Last, UserState, VerifyFun) ->
 		select_extension(?'id-ce-subjectAltName', Extensions),
 	    
 	    EmailAddress = extract_email(Subject),
-	    Name = [{directoryName, Subject}|EmailAddress],
+	    Name = subject_and_email_names(Subject, EmailAddress),
 	    
 	    AltNames = case AltSubject of
 			   undefined -> 
@@ -920,15 +920,30 @@ is_valid_uri(AbsURI) ->
             false
     end.
 
-is_rdnSeq({rdnSequence,[]}, {rdnSequence,[none]}) -> 
-    true;
 is_rdnSeq({rdnSequence,DirName}, {rdnSequence,Permitted}) ->
     is_dir_name(DirName, Permitted, false).
 
+%% Build the list of names to check against the name constraints. An
+%% empty subject DN carries no name to constrain (RFC 5280 4.1.2.6: such
+%% a certificate must use subjectAltName), so drop the directoryName
+%% entry and rely on the SAN and any subject email. A non-empty subject
+%% DN is included as a directoryName.
+subject_and_email_names({rdnSequence, []}, EmailAddress) ->
+    EmailAddress;
+subject_and_email_names(Subject, EmailAddress) ->
+    [{directoryName, Subject} | EmailAddress].
+
 is_permitted(_, no_constraints) ->
     true;
-is_permitted(Names, Constraints) ->
-    is_valid_name(Names, Constraints, true).
+is_permitted(Names, PermittedPerCA) when is_list(PermittedPerCA) ->
+    %% RFC 5280 6.1.4 (g): the permitted set is the intersection of every
+    %% constraining CA's permittedSubtrees. We keep each CA's subtrees
+    %% separately (per_ca list) and require the names to satisfy every
+    %% CA's set independently. This is a true intersection and matches
+    %% OpenSSL and Go. (Each CA's set keeps "match any within the set"
+    %% semantics, so subtree containment per CA still works.)
+    lists:all(fun(Constraints) -> is_valid_name(Names, Constraints, true) end,
+              PermittedPerCA).
 
 is_excluded([], _) ->
     false;
@@ -950,71 +965,34 @@ is_valid_name([{Type, Name} | Rest], Constraints, Default) ->
 	    is_valid_name(Rest, Constraints,Default)
     end.
 
-add_name_constraints(NewPermittedTrees, NewExcludedTrees, 
-		     #path_validation_state{
-					  permitted_subtrees = PermittedTrees,
-					  excluded_subtrees = ExcludedTrees} =
-		     ValidationState) ->
-    NewPermitted = subtree_intersection(NewPermittedTrees, PermittedTrees),
-    NewExcluded = subtree_union(NewExcludedTrees, ExcludedTrees),   
+add_name_constraints(NewPermittedTrees, NewExcludedTrees,
+                     #path_validation_state{
+                        permitted_subtrees = PermittedPerCA,
+                        excluded_subtrees = ExcludedTrees} =
+                         ValidationState) ->
+    %% Per-CA model (RFC 5280 6.1.4 (g)): keep this CA's permitted
+    %% subtrees as a separate set rather than merging them into one
+    %% list. A name must later satisfy every set (see is_permitted/2).
+    %% Excluded subtrees are a union, as before.
+    NewPermitted = case NewPermittedTrees of
+                       asn1_NOVALUE ->
+                           PermittedPerCA;
+                       _ ->
+                           add_permitted_set(NewPermittedTrees, PermittedPerCA)
+                   end,
+    NewExcluded = subtree_union(NewExcludedTrees, ExcludedTrees),
     ValidationState#path_validation_state{permitted_subtrees = NewPermitted,
-					  excluded_subtrees = NewExcluded}.
+                                          excluded_subtrees = NewExcluded}.
+
+add_permitted_set(Trees, no_constraints) ->
+    [Trees];
+add_permitted_set(Trees, PerCA) when is_list(PerCA) ->
+    [Trees | PerCA].
+
 subtree_union(asn1_NOVALUE, Trees) ->
     Trees;
 subtree_union(Trees1, Trees2) ->
     Trees1 ++ Trees2.
-
-subtree_intersection(asn1_NOVALUE, Trees) ->
-    Trees;
-subtree_intersection(List, no_constraints) ->
-    List;
-subtree_intersection([Tree | Trees1], Trees2) ->
-    Trees = is_in_intersection(Tree, Trees2),
-    subtree_intersection(Trees1, Trees);
-subtree_intersection([], TreesInt) ->
-    TreesInt.
-
-is_in_intersection(#'GeneralSubtree'{base  = 
-				     {directoryName, {rdnSequence, Name1}}} 
-		   = Name, 
-		   [#'GeneralSubtree'{base = 
-				      {directoryName, {rdnSequence, Name2}}} 
-		    | Trees]) ->
-    case is_dir_name(Name1, Name2, false) of
-	true ->
-	    [Name|Trees];
-	false ->
-	    [Name#'GeneralSubtree'{base = 
-				   {directoryName, {rdnSequence,[none]}}} 
-	     | Trees]
-    end;
-is_in_intersection(#'GeneralSubtree'{base = {ipAdress, Ip}}, 
-		   Trees = [#'GeneralSubtree'{base = {ipAdress, Ip}} | _]) ->
-    %% BUGBUG
-    Trees;
-is_in_intersection(#'GeneralSubtree'{base = {x400Address, OrAddr1}} = Addr, 
-		   [#'GeneralSubtree'{base = {x400Address, OrAddr2}} 
-		    | Trees]) ->	
-    case is_or_address(OrAddr1, OrAddr2) of
-	true ->
-	    [Addr|Trees];
-	false ->
-	    [#'GeneralSubtree'{base = {x400Address, ""}} | Trees]
-    end;
-
-is_in_intersection(#'GeneralSubtree'{base = {Type, Name1}} = Name, 
-		   [#'GeneralSubtree'{base = {Type, Name2}} 
-		    | Trees]) ->
-    case case_insensitive_match(Name1, Name2) of
-	true ->
-	    [Name|Trees];
-	false ->
-	    [#'GeneralSubtree'{base = {Type, ""}} | Trees]
-    end;
-is_in_intersection(New, []) ->
-    [New];
-is_in_intersection(Name, [Other | IntCandidates]) ->
-    [Other|is_in_intersection(Name, IntCandidates)].
 
 type_subtree_names(Type, SubTrees) ->
     [Name || #'GeneralSubtree'{base = {TreeType, Name}} <- SubTrees,
