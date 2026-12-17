@@ -343,9 +343,9 @@ certify(#certificate{asn1_certificates = ASN1Certs}, CertDbHandle, CertDbRef,
     [PeerCert | _ChainCerts ] = ASN1Certs,
     try
 	PathsAndAnchors  =
-	    ssl_certificate:trusted_cert_and_paths(ASN1Certs, CertDbHandle, CertDbRef,
-                                                   PartialChain),
-        
+	    ssl_certificate:trusted_cert_and_paths(ASN1Certs, CertDbHandle, CertDbRef, PartialChain,
+                                                   maps:get(depth, SSlOptions)),
+
 	case path_validate(PathsAndAnchors, ServerName, Role, CertDbHandle, CertDbRef, CRLDbHandle,
                            Version, SSlOptions, CertExt) of
 	    {ok, {PublicKeyInfo, _}} ->
